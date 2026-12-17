@@ -3,9 +3,11 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const test = require("node:test");
 
-const { runAllTests, ownsRun, WORKFLOW_FILES } = require("./run_all_tests.js");
+const { runAllTests, ownsRun, backoffMs, WORKFLOW_FILES } = require("./run_all_tests.js");
 
 const TITLES = {
   "tests-ios.yml": "iOS",
@@ -18,9 +20,10 @@ const TITLES = {
 // Every dispatch from every parent lands on the same commit of this repo.
 const SAME_HEAD_SHA = "c2a848efabec04503556f9b1910b109514e31f2b";
 
-// Mirror of the platform workflows' `run-name` expression.
+// Mirror of the platform workflows' `run-name` expression (checked against
+// the workflow files below).
 function runName(workflowFile, inputs) {
-  const source = inputs.source_sha || inputs.source_ref || "default branch";
+  const source = inputs.source_sha || "no source_sha";
   const pr = inputs.source_pr ? ` · PR ${inputs.source_pr}` : "";
   const dispatch = inputs.dispatch_id ? ` · [${inputs.dispatch_id}]` : "";
   return `${TITLES[workflowFile]} · ${source}${pr}${dispatch}`;
@@ -29,8 +32,19 @@ function runName(workflowFile, inputs) {
 function fakeGitHub({ returnRunIds = true, conclusionFor = () => "success" } = {}) {
   let nextId = 1000;
   const runs = [];
+  const strip = ({ inputs, polls, workflow_file, ...rest }) => ({ ...rest });
+  // A run completes on the second look at it.
+  const observe = (run) => {
+    run.polls += 1;
+    if (run.polls >= 2 && run.status !== "completed") {
+      run.status = "completed";
+      run.conclusion = conclusionFor(run);
+    }
+    return strip(run);
+  };
   const github = {
     runs,
+    calls: { list: 0, get: 0 },
     rest: {
       actions: {
         async createWorkflowDispatch(params) {
@@ -60,18 +74,18 @@ function fakeGitHub({ returnRunIds = true, conclusionFor = () => "success" } = {
             .filter((run) => run.workflow_file === params.workflow_id)
             .slice()
             .reverse()
-            .map(({ inputs, polls, ...rest }) => rest);
+            .map(strip);
           return { data: { workflow_runs: workflowRuns } };
         },
+        async listWorkflowRunsForRepo(params) {
+          assert.match(params.created, /^>=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+          assert.equal(params.event, "workflow_dispatch");
+          github.calls.list += 1;
+          return { data: { workflow_runs: runs.slice().reverse().map(observe) } };
+        },
         async getWorkflowRun({ run_id }) {
-          const run = runs.find((r) => r.id === run_id);
-          run.polls += 1;
-          if (run.polls >= 2) {
-            run.status = "completed";
-            run.conclusion = conclusionFor(run);
-          }
-          const { inputs, polls, ...rest } = run;
-          return { data: { ...rest } };
+          github.calls.get += 1;
+          return { data: observe(runs.find((r) => r.id === run_id)) };
         },
       },
     },
@@ -99,7 +113,7 @@ function fakeCore() {
   };
 }
 
-async function parent(github, { runId, sha, pr = "" }) {
+async function parent(github, { runId, sha, pr = "", sourceRef = "", sleep, now }) {
   const core = fakeCore();
   const files = {};
   const states = await runAllTests({
@@ -108,16 +122,29 @@ async function parent(github, { runId, sha, pr = "" }) {
     core,
     env: {
       INPUT_REF: "",
-      INPUT_SOURCE_REF: "",
+      INPUT_SOURCE_REF: sourceRef,
       INPUT_SOURCE_SHA: sha,
       INPUT_SOURCE_PR: pr,
       GITHUB_RUN_ID: String(runId),
       GITHUB_RUN_ATTEMPT: "1",
     },
-    sleep: () => new Promise((resolve) => setImmediate(resolve)),
+    sleep: sleep || (() => new Promise((resolve) => setImmediate(resolve))),
+    ...(now ? { now } : {}),
     writeFile: (name, data) => { files[name] = data; },
   });
   return { states, core, files };
+}
+
+// A fake clock: sleeping advances it.
+function fakeClock() {
+  const clock = { ms: Date.UTC(2026, 11, 18, 12, 0, 0), slept: [] };
+  clock.now = () => clock.ms;
+  clock.sleep = async (ms) => { clock.slept.push(ms); clock.ms += ms; };
+  return clock;
+}
+
+function httpError(status, headers = {}) {
+  return Object.assign(new Error(`HTTP ${status}`), { status, response: { status, headers } });
 }
 
 const SHA_A = "a".repeat(40);
@@ -169,8 +196,15 @@ test("a run whose name lacks the dispatch id is never taken as ours", async () =
     }
     return res;
   };
-  const { states, core } = await parent(github, { runId: 333, sha: SHA_A });
-  assert.equal(states.find((s) => s.workflow_file === "tests-ios.yml").conclusion, "foreign_run");
+  const { states, core, files } = await parent(github, { runId: 333, sha: SHA_A });
+  const ios = states.find((s) => s.workflow_file === "tests-ios.yml");
+  assert.equal(ios.conclusion, "foreign_run");
+  // The download step of tests-all.yml takes every non-green entry with a
+  // run_id: a refused run must not have one.
+  assert.equal(ios.run_id, "");
+  assert.equal(ios.run_url, "");
+  assert.equal(ios.foreign_run_id, String(github.runs.find((r) => r.workflow_file === "tests-ios.yml").id));
+  assert.equal(JSON.parse(files["downstream-results.json"]).find((s) => s.workflow_file === "tests-ios.yml").run_id, "");
   assert.equal(core.outputs.any_failed, "true");
   assert.ok(core.messages.some((m) => m.startsWith("error: tests-ios.yml")));
 });
@@ -198,15 +232,15 @@ test("without a run id, a run of another dispatch on the same commit is not adop
     }
     return res;
   };
-  let clock = 0;
+  const clock = fakeClock();
   const core = fakeCore();
   const states = await runAllTests({
     github,
     context: { repo: { owner: "o", repo: "r" }, ref: "refs/heads/main" },
     core,
     env: { INPUT_SOURCE_SHA: SHA_A, GITHUB_RUN_ID: "444", GITHUB_RUN_ATTEMPT: "2" },
-    sleep: async (ms) => { clock += ms; },
-    now: () => clock,
+    sleep: clock.sleep,
+    now: clock.now,
     writeFile: () => {},
   });
   const linux = states.find((s) => s.workflow_file === "tests-linux.yml");
@@ -237,4 +271,134 @@ test("ownsRun needs the exact dispatch id and the source SHA", () => {
   assert.equal(ownsRun({ display_title: `iOS · ${SHA_A} · [rat-12-11]` }, "rat-12-1", SHA_A), false);
   assert.equal(ownsRun({ display_title: title }, "rat-12-1", SHA_B), false);
   assert.equal(ownsRun({}, "rat-12-1", ""), false);
+});
+
+test("waiting costs one repository listing per poll", async () => {
+  const github = fakeGitHub();
+  const clock = fakeClock();
+  const { states } = await parent(github, { runId: 666, sha: SHA_A, sleep: clock.sleep, now: clock.now });
+  assert.ok(states.every((s) => s.conclusion === "success"));
+  assert.equal(github.calls.get, 0, "no per-run requests while every run is listed");
+  assert.equal(github.calls.list, 2);
+  assert.ok(clock.slept.every((ms) => ms === 30_000));
+});
+
+test("a run missing from the listing is fetched alone", async () => {
+  const github = fakeGitHub();
+  const list = github.rest.actions.listWorkflowRunsForRepo;
+  github.rest.actions.listWorkflowRunsForRepo = async (params) => {
+    const res = await list(params);
+    // More than 100 newer runs pushed our macOS run off the first page.
+    const macos = github.runs.find((r) => r.workflow_file === "tests-macos.yml");
+    res.data.workflow_runs = res.data.workflow_runs.filter((r) => r.id !== macos.id);
+    macos.polls -= 1;
+    return res;
+  };
+  const { states } = await parent(github, { runId: 667, sha: SHA_A });
+  assert.ok(states.every((s) => s.conclusion === "success"));
+  assert.ok(github.calls.get >= 2);
+});
+
+test("API errors and rate limits while waiting delay the poll instead of failing it", async () => {
+  const github = fakeGitHub();
+  const clock = fakeClock();
+  const resetSeconds = Math.floor(clock.ms / 1000) + 600;
+  const failures = [
+    httpError(403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetSeconds) }),
+    httpError(429, { "retry-after": "90" }),
+    httpError(502),
+  ];
+  const list = github.rest.actions.listWorkflowRunsForRepo;
+  github.rest.actions.listWorkflowRunsForRepo = async (params) => {
+    if (failures.length > 0) throw failures.shift();
+    return list(params);
+  };
+  const { states, core, files } = await parent(github, { runId: 668, sha: SHA_A, sleep: clock.sleep, now: clock.now });
+  assert.ok(states.every((s) => s.conclusion === "success"), JSON.stringify(states));
+  assert.equal(core.outputs.any_failed, "false");
+  assert.ok(files["downstream-results.json"]);
+  // Until the rate limit resets, then Retry-After, then the regular interval.
+  assert.deepEqual(clock.slept.slice(0, 3), [600_000, 90_000, 30_000]);
+  assert.equal(core.messages.filter((m) => m.startsWith("warning: Polling the platform runs failed")).length, 3);
+});
+
+test("API errors while looking up runs are retried", async () => {
+  const github = fakeGitHub({ returnRunIds: false });
+  const clock = fakeClock();
+  let failures = 2;
+  const list = github.rest.actions.listWorkflowRuns;
+  github.rest.actions.listWorkflowRuns = async (params) => {
+    if (failures > 0) { failures -= 1; throw httpError(500); }
+    return list(params);
+  };
+  const { states } = await parent(github, { runId: 669, sha: SHA_A, sleep: clock.sleep, now: clock.now });
+  assert.ok(states.every((s) => s.conclusion === "success"), JSON.stringify(states));
+  assert.equal(new Set(states.map((s) => s.run_id)).size, WORKFLOW_FILES.length);
+});
+
+test("results, output and summary are written however the wait ends", async () => {
+  // Polling never succeeds: the overall deadline ends the wait.
+  const github = fakeGitHub();
+  github.rest.actions.listWorkflowRunsForRepo = async () => { throw httpError(500); };
+  github.rest.actions.getWorkflowRun = async () => { throw httpError(500); };
+  const clock = fakeClock();
+  const timedOut = await parent(github, { runId: 670, sha: SHA_A, sleep: clock.sleep, now: clock.now });
+  assert.ok(timedOut.states.every((s) => s.conclusion === "timed_out"));
+  assert.ok(timedOut.states.every((s) => s.run_id), "timed-out runs keep their id for the log download");
+  assert.equal(timedOut.core.outputs.any_failed, "true");
+  assert.equal(JSON.parse(timedOut.files["downstream-results.json"]).length, WORKFLOW_FILES.length);
+
+  // Something unexpected throws mid-wait.
+  const broken = await parent(fakeGitHub(), {
+    runId: 671,
+    sha: SHA_A,
+    sleep: async () => { throw new Error("boom"); },
+  });
+  assert.ok(broken.states.every((s) => s.conclusion === "timed_out"));
+  assert.equal(broken.core.outputs.any_failed, "true");
+  assert.equal(JSON.parse(broken.files["downstream-results.json"]).length, WORKFLOW_FILES.length);
+  assert.ok(broken.core.messages.some((m) => m.includes("stopped early") && m.includes("boom")));
+});
+
+test("the source ref is passed on but never logged", async () => {
+  const github = fakeGitHub();
+  const sourceRef = "refs/heads/private-branch-name";
+  const { core } = await parent(github, { runId: 672, sha: SHA_A, sourceRef });
+  assert.ok(github.runs.every((r) => r.inputs.source_ref === sourceRef));
+  assert.ok(github.runs.every((r) => !r.display_title.includes("private-branch-name")));
+  assert.ok(core.messages.every((m) => !m.includes("private-branch-name")), core.messages.join("\n"));
+});
+
+test("backoffMs waits for the rate limit reset, Retry-After or the interval", () => {
+  const nowMs = 1_000_000;
+  assert.equal(backoffMs(httpError(429, { "retry-after": "5" }), nowMs, 30_000), 5_000);
+  assert.equal(
+    backoffMs(httpError(403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1060" }), nowMs, 30_000),
+    60_000
+  );
+  // A reset in the past still waits a second; a far one is capped.
+  assert.equal(backoffMs(httpError(403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1" }), nowMs, 30_000), 1_000);
+  assert.equal(backoffMs(httpError(429, { "retry-after": "86400" }), nowMs, 30_000), 10 * 60 * 1000);
+  assert.equal(backoffMs(httpError(403, { "x-ratelimit-remaining": "12" }), nowMs, 30_000), 30_000);
+  assert.equal(backoffMs(new Error("socket hang up"), nowMs, 30_000), 30_000);
+});
+
+test("the workflows' run names carry SHA, PR and dispatch id, but no source ref", () => {
+  const dir = path.join(__dirname, "..", "workflows");
+  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".yml"));
+  const named = files.filter((f) => /^run-name:/m.test(fs.readFileSync(path.join(dir, f), "utf8")));
+  for (const f of [...WORKFLOW_FILES, "tests-all.yml"]) {
+    assert.ok(named.includes(f), `${f} has a run-name`);
+  }
+  for (const f of named) {
+    const text = fs.readFileSync(path.join(dir, f), "utf8");
+    const runNameExpr = /^run-name: >-\n\s+(.+)$/m.exec(text);
+    assert.ok(runNameExpr, `${f}: run-name is one folded line`);
+    const expr = runNameExpr[1];
+    assert.ok(expr.includes("${{ inputs.source_sha || 'no source_sha' }}"), `${f}: ${expr}`);
+    assert.ok(expr.includes("${{ inputs.source_pr && format(' · PR {0}', inputs.source_pr) || '' }}"), `${f}: ${expr}`);
+    assert.ok(expr.includes("${{ inputs.dispatch_id && format(' · [{0}]', inputs.dispatch_id) || '' }}"), `${f}: ${expr}`);
+    assert.doesNotMatch(expr, /source_ref|source_repo/, `${f}: run names are public`);
+    assert.match(text, /^\s+dispatch_id:\n/m, `${f}: has a dispatch_id input`);
+  }
 });

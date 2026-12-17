@@ -25,7 +25,9 @@ Every workflow here runs only on `workflow_dispatch`, mostly from
   with its own dispatch id `rat-<run id>-<attempt>` and takes the id of each
   platform run from the dispatch API; without one it looks the run up by that
   dispatch id in the run name. It never takes a run by branch, commit, actor
-  or time, so parallel runs cannot pick up each other's platform results. Its
-  job summary lists the six runs. Logic and tests:
+  or time, so parallel runs cannot pick up each other's platform results.
+  While waiting it lists this repository's runs once every 30 s, waits out API
+  errors and rate limits, and writes its results and job summary (the six
+  runs) however the wait ends. Logic and tests:
   `.github/scripts/run_all_tests.js`,
   `node --test .github/scripts/run_all_tests.test.js`.

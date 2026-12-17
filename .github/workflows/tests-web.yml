@@ -1,6 +1,6 @@
 name: Web
 run-name: >-
-  Web · ${{ inputs.source_sha || inputs.source_ref || 'default branch' }}${{ inputs.source_pr && format(' · PR {0}', inputs.source_pr) || '' }}${{ inputs.dispatch_id && format(' · [{0}]', inputs.dispatch_id) || '' }}
+  Web · ${{ inputs.source_sha || 'no source_sha' }}${{ inputs.source_pr && format(' · PR {0}', inputs.source_pr) || '' }}${{ inputs.dispatch_id && format(' · [{0}]', inputs.dispatch_id) || '' }}
 
 on:
   workflow_dispatch:
