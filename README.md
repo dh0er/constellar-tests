@@ -8,8 +8,8 @@
 
 ## Dispatch
 
-Every workflow here runs only on `workflow_dispatch`, mostly from
-`dh0er/constellar` (inputs `source_sha`, `source_pr`, `dispatch_id`).
+Every workflow here runs only on `workflow_dispatch`, mostly from the source
+repository (inputs `source_sha`, `source_pr`, `dispatch_id`).
 
 - **Run names** carry the source commit, the PR and the dispatch id:
   `iOS · <source_sha> · PR 295 · [rat-<run id>-<attempt>]`. Find the runs of

@@ -252,16 +252,33 @@ async function runAllTests({
         const byId = new Map(
           ((listed.data && listed.data.workflow_runs) || []).map((run) => [String(run.id), run])
         );
+        const missing = [];
         for (const st of open()) {
-          let run = byId.get(st.run_id);
-          if (!run) {
-            run = (await github.rest.actions.getWorkflowRun({
+          const run = byId.get(st.run_id);
+          if (run) {
+            update(st, run, checked);
+          } else {
+            missing.push(st);
+          }
+        }
+        // Fetched one by one: an error on one run does not hold up the others.
+        for (const st of missing) {
+          try {
+            const run = (await github.rest.actions.getWorkflowRun({
               owner,
               repo,
               run_id: Number(st.run_id),
             })).data || {};
+            update(st, run, checked);
+          } catch (e) {
+            const retryMs = backoffMs(e, now(), 0);
+            core.warning(`Reading ${st.workflow_file} (${st.run_id}) failed (${describe(e)}); retrying`);
+            if (retryMs > 0) {
+              // Rate limited: the other runs can wait for the next poll.
+              waitMs = Math.max(waitMs, retryMs);
+              break;
+            }
           }
-          update(st, run, checked);
         }
       } catch (e) {
         waitMs = backoffMs(e, now(), POLL_INTERVAL_MS);

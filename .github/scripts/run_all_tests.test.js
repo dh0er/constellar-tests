@@ -322,6 +322,49 @@ test("API errors and rate limits while waiting delay the poll instead of failing
   assert.equal(core.messages.filter((m) => m.startsWith("warning: Polling the platform runs failed")).length, 3);
 });
 
+test("an error reading one run does not hold up the others", async () => {
+  const github = fakeGitHub();
+  const clock = fakeClock();
+  const list = github.rest.actions.listWorkflowRunsForRepo;
+  const ios = () => github.runs.find((r) => r.workflow_file === "tests-ios.yml");
+  github.rest.actions.listWorkflowRunsForRepo = async (params) => {
+    const res = await list(params);
+    // The iOS run (first in the list) is never listed, and reading it fails:
+    // it was deleted.
+    res.data.workflow_runs = res.data.workflow_runs.filter((r) => r.id !== ios().id);
+    return res;
+  };
+  github.rest.actions.getWorkflowRun = async () => { throw httpError(404); };
+  const { states } = await parent(github, { runId: 673, sha: SHA_A, sleep: clock.sleep, now: clock.now });
+  assert.equal(states.find((s) => s.workflow_file === "tests-ios.yml").conclusion, "timed_out");
+  assert.deepEqual(
+    states.filter((s) => s.workflow_file !== "tests-ios.yml").map((s) => s.conclusion),
+    Array(WORKFLOW_FILES.length - 1).fill("success")
+  );
+});
+
+test("a rate limit while reading single runs waits for the reset", async () => {
+  const github = fakeGitHub();
+  const clock = fakeClock();
+  const list = github.rest.actions.listWorkflowRunsForRepo;
+  github.rest.actions.listWorkflowRunsForRepo = async (params) => {
+    const res = await list(params);
+    // Nothing is listed: every run is read on its own.
+    for (const run of github.runs) run.polls -= 1;
+    res.data.workflow_runs = [];
+    return res;
+  };
+  const get = github.rest.actions.getWorkflowRun;
+  let limited = 1;
+  github.rest.actions.getWorkflowRun = async (params) => {
+    if (limited > 0) { limited -= 1; throw httpError(429, { "retry-after": "120" }); }
+    return get(params);
+  };
+  const { states } = await parent(github, { runId: 674, sha: SHA_A, sleep: clock.sleep, now: clock.now });
+  assert.ok(states.every((s) => s.conclusion === "success"), JSON.stringify(states));
+  assert.equal(clock.slept[0], 120_000);
+});
+
 test("API errors while looking up runs are retried", async () => {
   const github = fakeGitHub({ returnRunIds: false });
   const clock = fakeClock();
