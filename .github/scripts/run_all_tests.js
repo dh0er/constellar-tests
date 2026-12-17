@@ -40,6 +40,9 @@ const DISCOVERY_TIMEOUT_MS = 5 * 60 * 1000;
 const DISCOVERY_INTERVAL_MS = 5000;
 const POLL_INTERVAL_MS = 30_000;
 const MAX_BACKOFF_MS = 10 * 60 * 1000;
+// GitHub: after a secondary rate limit without retry-after, wait at least a
+// minute.
+const RATE_LIMIT_WAIT_MS = 60_000;
 
 function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -52,7 +55,8 @@ function ownsRun(run, dispatchId, sourceSha) {
 }
 
 // How long to wait after a failed API call: until the rate limit resets when
-// the API says so, otherwise the regular interval.
+// the API says so, at least a minute after a rate limit that does not, and
+// otherwise the regular interval.
 function backoffMs(error, nowMs, fallbackMs) {
   const headers = (error && error.response && error.response.headers) || {};
   const retryAfter = Number(headers["retry-after"]);
@@ -62,6 +66,10 @@ function backoffMs(error, nowMs, fallbackMs) {
   const reset = Number(headers["x-ratelimit-reset"]);
   if (String(headers["x-ratelimit-remaining"]) === "0" && reset > 0) {
     return Math.min(Math.max(reset * 1000 - nowMs, 1000), MAX_BACKOFF_MS);
+  }
+  const status = error && error.status;
+  if (status === 429 || (status === 403 && /rate limit/i.test((error && error.message) || ""))) {
+    return Math.max(fallbackMs, RATE_LIMIT_WAIT_MS);
   }
   return fallbackMs;
 }

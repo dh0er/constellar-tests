@@ -143,8 +143,8 @@ function fakeClock() {
   return clock;
 }
 
-function httpError(status, headers = {}) {
-  return Object.assign(new Error(`HTTP ${status}`), { status, response: { status, headers } });
+function httpError(status, headers = {}, message = `HTTP ${status}`) {
+  return Object.assign(new Error(message), { status, response: { status, headers } });
 }
 
 const SHA_A = "a".repeat(40);
@@ -343,6 +343,31 @@ test("an error reading one run does not hold up the others", async () => {
   );
 });
 
+test("a rate limit without headers while reading single runs stops the round", async () => {
+  const github = fakeGitHub();
+  const clock = fakeClock();
+  const list = github.rest.actions.listWorkflowRunsForRepo;
+  github.rest.actions.listWorkflowRunsForRepo = async (params) => {
+    const res = await list(params);
+    for (const run of github.runs) run.polls -= 1;
+    res.data.workflow_runs = [];
+    return res;
+  };
+  const get = github.rest.actions.getWorkflowRun;
+  let limited = 1;
+  let reads = 0;
+  github.rest.actions.getWorkflowRun = async (params) => {
+    reads += 1;
+    if (limited > 0) { limited -= 1; throw httpError(403, {}, "You have exceeded a secondary rate limit."); }
+    return get(params);
+  };
+  const { states } = await parent(github, { runId: 675, sha: SHA_A, sleep: clock.sleep, now: clock.now });
+  assert.ok(states.every((s) => s.conclusion === "success"), JSON.stringify(states));
+  assert.equal(clock.slept[0], 60_000);
+  // The first read was limited: no other run was read in that round.
+  assert.equal(reads, 1 + 2 * WORKFLOW_FILES.length);
+});
+
 test("a rate limit while reading single runs waits for the reset", async () => {
   const github = fakeGitHub();
   const clock = fakeClock();
@@ -424,6 +449,14 @@ test("backoffMs waits for the rate limit reset, Retry-After or the interval", ()
   assert.equal(backoffMs(httpError(429, { "retry-after": "86400" }), nowMs, 30_000), 10 * 60 * 1000);
   assert.equal(backoffMs(httpError(403, { "x-ratelimit-remaining": "12" }), nowMs, 30_000), 30_000);
   assert.equal(backoffMs(new Error("socket hang up"), nowMs, 30_000), 30_000);
+  // Rate limits without headers: at least a minute.
+  assert.equal(backoffMs(httpError(429), nowMs, 30_000), 60_000);
+  assert.equal(backoffMs(httpError(429), nowMs, 0), 60_000);
+  assert.equal(
+    backoffMs(httpError(403, {}, "You have exceeded a secondary rate limit."), nowMs, 5_000),
+    60_000
+  );
+  assert.equal(backoffMs(httpError(403, {}, "Resource not accessible by integration"), nowMs, 30_000), 30_000);
 });
 
 test("the workflows' run names carry SHA, PR and dispatch id, but no source ref", () => {
