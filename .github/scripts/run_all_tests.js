@@ -194,9 +194,15 @@ async function runAllTests({
             per_page: 100,
           });
         } catch (e) {
+          const retryMs = backoffMs(e, now(), 0);
           core.warning(`Looking up ${st.workflow_file} failed (${describe(e)}); retrying`);
-          waitMs = Math.max(waitMs, backoffMs(e, now(), DISCOVERY_INTERVAL_MS));
-          break;
+          if (retryMs > 0) {
+            // Rate limited: the other lookups can wait for the next round.
+            waitMs = Math.max(waitMs, retryMs);
+            break;
+          }
+          // Any other error: the other platforms are still looked up.
+          continue;
         }
         const mine = ((runs.data && runs.data.workflow_runs) || [])
           .filter((run) => ownsRun(run, dispatchId, sourceSha))

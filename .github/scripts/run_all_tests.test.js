@@ -344,16 +344,40 @@ test("an error reading one run does not hold up the others", async () => {
   const github = fakeGitHub();
   const clock = fakeClock();
   const list = github.rest.actions.listWorkflowRunsForRepo;
-  const ios = () => github.runs.find((r) => r.workflow_file === "tests-ios.yml");
+  const runOf = (file) => github.runs.find((r) => r.workflow_file === file);
+  const unlisted = ["tests-ios.yml", "tests-macos.yml"];
   github.rest.actions.listWorkflowRunsForRepo = async (params) => {
     const res = await list(params);
-    // The iOS run (first in the list) is never listed, and reading it fails:
-    // it was deleted.
-    res.data.workflow_runs = res.data.workflow_runs.filter((r) => r.id !== ios().id);
+    // The iOS and macOS runs (first in the list) are never listed: both are
+    // read alone. Reading iOS fails (it was deleted); macOS reads fine.
+    res.data.workflow_runs = res.data.workflow_runs.filter(
+      (r) => !unlisted.some((file) => runOf(file).id === r.id)
+    );
     return res;
   };
-  github.rest.actions.getWorkflowRun = async () => { throw httpError(404); };
+  const getRun = github.rest.actions.getWorkflowRun;
+  github.rest.actions.getWorkflowRun = async (params) => {
+    if (params.run_id === runOf("tests-ios.yml").id) throw httpError(404);
+    return getRun(params);
+  };
   const { states } = await parent(github, { runId: 673, sha: SHA_A, sleep: clock.sleep, now: clock.now });
+  assert.equal(states.find((s) => s.workflow_file === "tests-ios.yml").conclusion, "timed_out");
+  assert.deepEqual(
+    states.filter((s) => s.workflow_file !== "tests-ios.yml").map((s) => s.conclusion),
+    Array(WORKFLOW_FILES.length - 1).fill("success")
+  );
+});
+
+test("without run ids, a lookup error for one platform does not hold up the others", async () => {
+  const github = fakeGitHub({ returnRunIds: false });
+  const clock = fakeClock();
+  const listRuns = github.rest.actions.listWorkflowRuns;
+  // Looking up iOS (first in the list) always fails; the others work.
+  github.rest.actions.listWorkflowRuns = async (params) => {
+    if (params.workflow_id === "tests-ios.yml") throw httpError(404);
+    return listRuns(params);
+  };
+  const { states } = await parent(github, { runId: 674, sha: SHA_A, sleep: clock.sleep, now: clock.now });
   assert.equal(states.find((s) => s.workflow_file === "tests-ios.yml").conclusion, "timed_out");
   assert.deepEqual(
     states.filter((s) => s.workflow_file !== "tests-ios.yml").map((s) => s.conclusion),
