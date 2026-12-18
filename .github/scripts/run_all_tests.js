@@ -136,28 +136,7 @@ async function runAllTests({
   const open = () => states.filter((s) => s.status !== "completed");
   const undiscovered = () => open().filter((s) => !s.run_id);
 
-  // A run's name lacks our dispatch id or source SHA: its result never counts,
-  // and its id leaves run_id so no step downloads its logs as ours.
-  const refuse = (st, run) => {
-    core.error(
-      `${st.workflow_file} (${st.run_id}) is not this dispatch: run name ` +
-      `${JSON.stringify(run.display_title || "")} lacks ${token}` +
-      (sourceSha ? ` or ${sourceSha}` : "")
-    );
-    st.foreign_run_id = st.run_id;
-    st.run_id = "";
-    st.run_url = "";
-    st.status = "completed";
-    st.conclusion = "foreign_run";
-  };
-  const update = (st, run, checked) => {
-    if (!checked.has(st.run_id)) {
-      if (!ownsRun(run, dispatchId, sourceSha)) {
-        refuse(st, run);
-        return;
-      }
-      checked.add(st.run_id);
-    }
+  const update = (st, run) => {
     const prevStatus = st.status;
     st.status = run.status || "unknown";
     st.conclusion = run.conclusion || "";
@@ -168,6 +147,8 @@ async function runAllTests({
 
   try {
     // 1) Dispatch every workflow; the API answers with the id of the new run.
+    // That run is ours: its name is not checked, as GitHub shows a new run's
+    // `run-name` only seconds later (until then the bare workflow name).
     for (const st of states) {
       try {
         const res = await github.rest.actions.createWorkflowDispatch({
@@ -243,10 +224,7 @@ async function runAllTests({
 
     // 3) Wait until every run completes (or the overall deadline). One poll is
     // one listing of this repository's runs since the dispatch; a run missing
-    // from it (only if more than 100 runs started since) is fetched alone. Each
-    // run is checked once against the dispatch id and source SHA in its name
-    // before its result counts.
-    const checked = new Set();
+    // from it (only if more than 100 runs started since) is fetched alone.
     while (open().length > 0 && now() < deadlineMs) {
       let waitMs = POLL_INTERVAL_MS;
       try {
@@ -264,7 +242,7 @@ async function runAllTests({
         for (const st of open()) {
           const run = byId.get(st.run_id);
           if (run) {
-            update(st, run, checked);
+            update(st, run);
           } else {
             missing.push(st);
           }
@@ -277,7 +255,7 @@ async function runAllTests({
               repo,
               run_id: Number(st.run_id),
             })).data || {};
-            update(st, run, checked);
+            update(st, run);
           } catch (e) {
             const retryMs = backoffMs(e, now(), 0);
             core.warning(`Reading ${st.workflow_file} (${st.run_id}) failed (${describe(e)}); retrying`);
@@ -321,7 +299,7 @@ async function runAllTests({
         ...states.map((s) => [
           s.workflow_file,
           s.conclusion || "unknown",
-          s.run_url ? `<a href="${s.run_url}">${s.run_id}</a>` : (s.foreign_run_id ? `refused ${s.foreign_run_id}` : "n/a"),
+          s.run_url ? `<a href="${s.run_url}">${s.run_id}</a>` : "n/a",
         ]),
       ])
       .write();

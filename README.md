@@ -26,6 +26,8 @@ repository (inputs `source_sha`, `source_pr`, `dispatch_id`).
   platform run from the dispatch API; without one it looks the run up by that
   dispatch id in the run name. It never takes a run by branch, commit, actor
   or time, so parallel runs cannot pick up each other's platform results.
+  GitHub shows a new run's name only seconds after the dispatch (until then
+  the bare workflow name), so a run id from the API is not checked by name.
   While waiting it lists this repository's runs once every 30 s, waits out API
   errors and rate limits, and writes its results and job summary (the six
   runs) however the wait ends. Logic and tests:

@@ -29,13 +29,16 @@ function runName(workflowFile, inputs) {
   return `${TITLES[workflowFile]} · ${source}${pr}${dispatch}`;
 }
 
-function fakeGitHub({ returnRunIds = true, conclusionFor = () => "success" } = {}) {
+// titleAfterLooks: GitHub shows a new run's `run-name` only after a few
+// seconds; until then display_title is the bare workflow name.
+function fakeGitHub({ returnRunIds = true, conclusionFor = () => "success", titleAfterLooks = 0 } = {}) {
   let nextId = 1000;
   const runs = [];
-  const strip = ({ inputs, polls, workflow_file, ...rest }) => ({ ...rest });
+  const strip = ({ inputs, polls, workflow_file, full_title, ...rest }) => ({ ...rest });
   // A run completes on the second look at it.
   const observe = (run) => {
     run.polls += 1;
+    if (run.polls >= titleAfterLooks) run.display_title = run.full_title;
     if (run.polls >= 2 && run.status !== "completed") {
       run.status = "completed";
       run.conclusion = conclusionFor(run);
@@ -54,7 +57,10 @@ function fakeGitHub({ returnRunIds = true, conclusionFor = () => "success" } = {
             id: nextId++,
             workflow_file: params.workflow_id,
             inputs: params.inputs,
-            display_title: runName(params.workflow_id, params.inputs),
+            display_title: titleAfterLooks > 0
+              ? TITLES[params.workflow_id]
+              : runName(params.workflow_id, params.inputs),
+            full_title: runName(params.workflow_id, params.inputs),
             head_sha: SAME_HEAD_SHA,
             html_url: "",
             status: "queued",
@@ -186,27 +192,39 @@ for (const returnRunIds of [true, false]) {
   });
 }
 
-test("a run whose name lacks the dispatch id is never taken as ours", async () => {
-  const github = fakeGitHub();
-  const dispatch = github.rest.actions.createWorkflowDispatch;
-  github.rest.actions.createWorkflowDispatch = async (params) => {
-    const res = await dispatch(params);
-    if (params.workflow_id === "tests-ios.yml") {
-      github.runs.find((r) => r.id === res.data.workflow_run_id).display_title = "iOS";
+// 2026-12-18: a validation run read its Web run a second after the dispatch,
+// still named "Web", refused it as foreign and failed with six green runs.
+test("a run the dispatch API names is ours before its run name shows", async () => {
+  // The names never show within the test; the runs complete before.
+  const github = fakeGitHub({ titleAfterLooks: 99 });
+  const { states, core, files } = await parent(github, { runId: 333, sha: SHA_A });
+  assert.ok(github.runs.every((r) => r.display_title === TITLES[r.workflow_file]));
+  assert.deepEqual(states.map((s) => s.conclusion), WORKFLOW_FILES.map(() => "success"));
+  assert.deepEqual(
+    states.map((s) => s.run_id),
+    github.runs.map((r) => String(r.id))
+  );
+  assert.equal(core.outputs.any_failed, "false");
+  assert.equal(JSON.parse(files["downstream-results.json"]).length, WORKFLOW_FILES.length);
+});
+
+test("without a run id, a run is looked up once its name shows the dispatch id", async () => {
+  const github = fakeGitHub({ returnRunIds: false, titleAfterLooks: 1 });
+  const listRuns = github.rest.actions.listWorkflowRuns;
+  let lookups = 0;
+  // Each lookup is one look at the runs: the names show on the first.
+  github.rest.actions.listWorkflowRuns = async (params) => {
+    lookups += 1;
+    const res = await listRuns(params);
+    for (const run of github.runs) {
+      if (run.workflow_file === params.workflow_id) run.display_title = run.full_title;
     }
     return res;
   };
-  const { states, core, files } = await parent(github, { runId: 333, sha: SHA_A });
-  const ios = states.find((s) => s.workflow_file === "tests-ios.yml");
-  assert.equal(ios.conclusion, "foreign_run");
-  // The download step of tests-all.yml takes every non-green entry with a
-  // run_id: a refused run must not have one.
-  assert.equal(ios.run_id, "");
-  assert.equal(ios.run_url, "");
-  assert.equal(ios.foreign_run_id, String(github.runs.find((r) => r.workflow_file === "tests-ios.yml").id));
-  assert.equal(JSON.parse(files["downstream-results.json"]).find((s) => s.workflow_file === "tests-ios.yml").run_id, "");
-  assert.equal(core.outputs.any_failed, "true");
-  assert.ok(core.messages.some((m) => m.startsWith("error: tests-ios.yml")));
+  const { states, core } = await parent(github, { runId: 334, sha: SHA_A });
+  assert.deepEqual(states.map((s) => s.conclusion), WORKFLOW_FILES.map(() => "success"));
+  assert.ok(lookups > WORKFLOW_FILES.length, "the first lookups found no named run");
+  assert.equal(core.outputs.any_failed, "false");
 });
 
 test("without a run id, a run of another dispatch on the same commit is not adopted", async () => {
