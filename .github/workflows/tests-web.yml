@@ -1,4 +1,6 @@
 name: Web
+run-name: >-
+  Web · ${{ inputs.source_sha || 'no source_sha' }}${{ inputs.source_pr && format(' · PR {0}', inputs.source_pr) || '' }}${{ inputs.dispatch_id && format(' · [{0}]', inputs.dispatch_id) || '' }}
 
 on:
   workflow_dispatch:
@@ -17,6 +19,10 @@ on:
         default: ""
       source_pr:
         description: "PR number in the source repo (optional)"
+        required: false
+        default: ""
+      dispatch_id:
+        description: "Correlation id of the dispatching run (optional); part of the run name, so the dispatcher finds exactly this run"
         required: false
         default: ""
 

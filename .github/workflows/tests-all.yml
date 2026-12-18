@@ -1,4 +1,6 @@
 name: Run All Tests
+run-name: >-
+    Run All Tests · ${{ inputs.source_sha || 'no source_sha' }}${{ inputs.source_pr && format(' · PR {0}', inputs.source_pr) || '' }}${{ inputs.dispatch_id && format(' · [{0}]', inputs.dispatch_id) || '' }}
 
 on:
     workflow_dispatch:
@@ -23,6 +25,10 @@ on:
                 description: "PR number in the source repo (optional)"
                 required: false
                 default: ""
+            dispatch_id:
+                description: "Correlation id of the dispatching run (optional); part of the run name, so the dispatcher finds exactly this run"
+                required: false
+                default: ""
 
 permissions:
     contents: read
@@ -39,6 +45,11 @@ jobs:
         runs-on: ubuntu-latest
         timeout-minutes: 240
         steps:
+            # The dispatcher lives in .github/scripts/run_all_tests.js (tests:
+            # node --test .github/scripts/run_all_tests.test.js).
+            - name: Checkout dispatcher and helper scripts
+              uses: actions/checkout@v7
+
             - name: Trigger and wait for all platform test workflows
               id: dispatch_and_wait
               uses: actions/github-script@v9
@@ -50,179 +61,8 @@ jobs:
               with:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   script: |
-                      const fs = require("fs");
-
-                      // Dispatch slowest/macOS-limited workflows first so they claim
-                      // runner capacity immediately without waiting behind faster jobs.
-                      const workflowFiles = [
-                        "tests-ios.yml",
-                        "tests-macos.yml",
-                        "tests-android.yml",
-                        "tests-linux.yml",
-                        "tests-windows.yml",
-                        "tests-web.yml",
-                      ];
-
-                      const refInput = (process.env.INPUT_REF || "").trim();
-                      const ref = refInput || context.ref.replace(/^refs\/(heads|tags)\//, "");
-                      const sourceRefInput = (process.env.INPUT_SOURCE_REF || "").trim();
-                      const sourceShaInput = (process.env.INPUT_SOURCE_SHA || "").trim();
-                      let sourcePrInput = (process.env.INPUT_SOURCE_PR || "").trim();
-
-                      // Derive PR number from a refs/pull/<n>/... ref when not explicitly provided.
-                      if (!sourcePrInput && /^refs\/pull\/(\d+)\//.test(sourceRefInput)) {
-                        sourcePrInput = sourceRefInput.match(/^refs\/pull\/(\d+)\//)[1];
-                      }
-
-                      const dispatchStartedAtMs = Date.now();
-                      // Resolve the requested ref to an immutable commit SHA so:
-                      // - all dispatched workflows run the exact same commit
-                      // - we can reliably discover the created workflow runs via head_sha
-                      let targetSha = context.sha;
-                      if (refInput) {
-                        const commit = await github.rest.repos.getCommit({
-                          owner: context.repo.owner,
-                          repo: context.repo.repo,
-                          ref: refInput,
-                        });
-                        targetSha = commit.data.sha;
-                      }
-
-                      const tokenUser = process.env.GITHUB_ACTOR;
-                      const dispatchInputs = {
-                        ...(sourceRefInput ? { source_ref: sourceRefInput } : {}),
-                        ...(sourceShaInput ? { source_sha: sourceShaInput } : {}),
-                        ...(sourcePrInput ? { source_pr: sourcePrInput } : {}),
-                      };
-
-                      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-                      const deadlineMs = dispatchStartedAtMs + (220 * 60 * 1000);
-                      const createdAfter = new Date(dispatchStartedAtMs - 60_000);
-
-                      const states = workflowFiles.map((workflow_id) => ({
-                        workflow_file: workflow_id,
-                        ref,
-                        target_sha: targetSha,
-                        run_id: "",
-                        run_url: "",
-                        status: "pending",
-                        conclusion: "",
-                      }));
-
-                      // 1) Dispatch all 6 workflows sequentially in order (takes ~2s total).
-                      for (const st of states) {
-                        core.info(`Dispatching ${st.workflow_file} on ref=${ref} (targetSha=${targetSha}, actor=${tokenUser})`);
-                        try {
-                          await github.rest.actions.createWorkflowDispatch({
-                            owner: context.repo.owner,
-                            repo: context.repo.repo,
-                            workflow_id: st.workflow_file,
-                            ref: targetSha,
-                            inputs: dispatchInputs,
-                          });
-                        } catch (e) {
-                          core.warning(`Dispatch with ref=SHA failed for ${st.workflow_file}; falling back to ref=${ref}. Error: ${e?.message ?? e}`);
-                          await github.rest.actions.createWorkflowDispatch({
-                            owner: context.repo.owner,
-                            repo: context.repo.repo,
-                            workflow_id: st.workflow_file,
-                            ref,
-                            inputs: dispatchInputs,
-                          });
-                        }
-                      }
-
-                      // 2) Discover all 6 created runs.
-                      const discoveryDeadlineMs = Math.min(deadlineMs, Date.now() + 5 * 60 * 1000);
-                      while (states.some((s) => !s.run_id) && Date.now() < discoveryDeadlineMs) {
-                        for (const st of states) {
-                          if (st.run_id) continue;
-                          const runs = await github.rest.actions.listWorkflowRuns({
-                            owner: context.repo.owner,
-                            repo: context.repo.repo,
-                            workflow_id: st.workflow_file,
-                            event: "workflow_dispatch",
-                            per_page: 20,
-                          });
-                          const all = (runs.data.workflow_runs || [])
-                            .filter((r) => r && new Date(r.created_at) >= createdAfter)
-                            .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-                          const shaCandidates = all.filter((r) => (r.head_sha ?? "") === targetSha);
-                          const branchCandidates = all.filter((r) => (r.head_branch ?? "") === ref);
-                          const candidates = shaCandidates.length > 0 ? shaCandidates : branchCandidates;
-                          const found = candidates.find((r) => {
-                            const actor = r.triggering_actor?.login ?? r.actor?.login;
-                            return !tokenUser || !actor || actor === tokenUser;
-                          }) || candidates[0] || null;
-                          if (found) {
-                            st.run_id = String(found.id);
-                            st.run_url = found.html_url;
-                            st.status = found.status || "queued";
-                            st.conclusion = found.conclusion || "";
-                            core.info(`Discovered ${st.workflow_file}: run id=${st.run_id} url=${st.run_url}`);
-                          }
-                        }
-                        if (states.some((s) => !s.run_id)) {
-                          await sleep(5000);
-                        }
-                      }
-
-                      for (const st of states) {
-                        if (!st.run_id) {
-                          st.status = "completed";
-                          st.conclusion = "timed_out";
-                          core.warning(`Timed out discovering run for ${st.workflow_file} (ref=${ref}, targetSha=${targetSha}).`);
-                        }
-                      }
-
-                      // 3) Poll all discovered runs until completed (or overall deadline).
-                      while (states.some((s) => s.status !== "completed") && Date.now() < deadlineMs) {
-                        for (const st of states) {
-                          if (st.status === "completed" || !st.run_id) continue;
-                          const runRes = await github.rest.actions.getWorkflowRun({
-                            owner: context.repo.owner,
-                            repo: context.repo.repo,
-                            run_id: Number(st.run_id),
-                          });
-                          const prevStatus = st.status;
-                          st.status = runRes.data.status || "unknown";
-                          st.conclusion = runRes.data.conclusion || "";
-                          if (st.status !== prevStatus || st.status === "completed") {
-                            core.info(`${st.workflow_file} (${st.run_id}): status=${st.status} conclusion=${st.conclusion}`);
-                          }
-                        }
-                        if (states.some((s) => s.status !== "completed")) {
-                          await sleep(15000);
-                        }
-                      }
-
-                      for (const st of states) {
-                        if (st.status !== "completed") {
-                          st.status = "completed";
-                          st.conclusion = "timed_out";
-                          core.warning(`Timed out waiting for ${st.workflow_file} run id=${st.run_id} to complete.`);
-                        }
-                      }
-
-                      const anyFailed = states.some((s) => s.conclusion !== "success");
-                      fs.writeFileSync("downstream-results.json", JSON.stringify(states, null, 2));
-                      core.setOutput("any_failed", anyFailed ? "true" : "false");
-
-                      await core.summary
-                        .addHeading("Run All Tests — Downstream Results")
-                        .addTable([
-                          [
-                            { data: "Workflow", header: true },
-                            { data: "Conclusion", header: true },
-                            { data: "Run", header: true },
-                          ],
-                          ...states.map((s) => [
-                            s.workflow_file,
-                            s.conclusion || "unknown",
-                            s.run_url ? `<a href="${s.run_url}">${s.run_id}</a>` : "n/a",
-                          ]),
-                        ])
-                        .write();
+                      const { runAllTests } = require("./.github/scripts/run_all_tests.js");
+                      await runAllTests({ github, context, core });
 
             - name: Record downstream run info
               if: ${{ always() }}
@@ -294,12 +134,6 @@ jobs:
                       done < "${out_dir}/_artifact_index.txt"
                     fi
                   done < failed-runs.tsv
-
-            - name: Checkout helper scripts for failure bundle encryption
-              if: ${{ always() && steps.dispatch_and_wait.outputs.any_failed == 'true' }}
-              uses: actions/checkout@v7
-              with:
-                  clean: false
 
             - name: Setup Node for failure bundle encryption
               if: ${{ always() && steps.dispatch_and_wait.outputs.any_failed == 'true' }}

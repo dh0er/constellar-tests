@@ -1,4 +1,6 @@
 name: Admin tests
+run-name: >-
+  Admin tests · ${{ inputs.source_sha || 'no source_sha' }}${{ inputs.source_pr && format(' · PR {0}', inputs.source_pr) || '' }}${{ inputs.dispatch_id && format(' · [{0}]', inputs.dispatch_id) || '' }}
 
 # Tests of Constellar Admin (admin/ and the schema `admin` of the source
 # repository). Separate from the app's workflows; one Linux run with two jobs.
@@ -19,6 +21,10 @@ on:
         default: ""
       source_pr:
         description: "PR number in the source repo (optional)"
+        required: false
+        default: ""
+      dispatch_id:
+        description: "Correlation id of the dispatching run (optional); part of the run name, so the dispatcher finds exactly this run"
         required: false
         default: ""
 
