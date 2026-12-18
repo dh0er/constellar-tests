@@ -6,11 +6,10 @@
 // creation time tells their platform runs apart. Each platform run is tied to
 // one run attempt of this workflow by a dispatch id instead:
 // - the dispatch API returns the id of the run it created
-//   (`return_run_details`);
+//   (`return_run_details`), and that run is taken as is;
 // - the platform workflows put the source SHA and the dispatch id into their
-//   run name (`run-name`), and a run whose name lacks them is never taken as
-//   ours. Without a run id from the API the run is looked up by that name, and
-//   only by it.
+//   run name (`run-name`). Without a run id from the API the run is looked up
+//   by that name, and only by it: a run whose name lacks them is never taken.
 //
 // Waiting costs one API call per poll (one listing of this repository's runs),
 // API errors and rate limits only delay the next poll, and the results file,
