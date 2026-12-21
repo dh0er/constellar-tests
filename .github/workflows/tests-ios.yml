@@ -158,7 +158,7 @@ jobs:
         if: ${{ failure() && steps.shard-support.outputs.run_shard == 'true' }}
         env:
           CI_LOG_PUBLIC_KEY: ${{ secrets.CI_LOG_PUBLIC_KEY }}
-        run: node .github/scripts/ci_crypto.mjs encrypt-artifact --base-dir repo/integration_test --out "$RUNNER_TEMP/layer1-screenshots-ios-shard-${{ matrix.shard }}.tar.gz.cenc1" screenshots
+        run: node .github/scripts/ci_crypto.mjs encrypt-artifact --base-dir repo/integration_test --out "$RUNNER_TEMP/layer1-screenshots-ios-shard-${{ matrix.shard }}.tar.gz.cenc1" screenshots driver_results
       - uses: actions/upload-artifact@v7
         if: ${{ failure() && steps.shard-support.outputs.run_shard == 'true' }}
         with:
