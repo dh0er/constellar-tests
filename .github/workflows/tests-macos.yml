@@ -138,6 +138,9 @@ jobs:
           ruby-version: "3.3"
       - name: Run interpreter (execute 'run' steps from cloned workflow)
         if: ${{ steps.shard-support.outputs.run_shard == 'true' }}
+        # Below the job limit: a step that runs into its own limit fails, and the
+        # artifacts are still uploaded. A job that does is cancelled without them.
+        timeout-minutes: 36
         env:
           CI_LOG_PUBLIC_KEY: ${{ secrets.CI_LOG_PUBLIC_KEY }}
         run: node .github/scripts/ci_crypto.mjs wrap -- ruby .github/scripts/run_workflow_run_steps.rb --workflow repo/.github/workflows/tests-macos.yml --job layer1-tests --default-working-directory repo
