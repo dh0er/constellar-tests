@@ -165,6 +165,9 @@ jobs:
         run: node .github/scripts/ci_crypto.mjs wrap -- ruby .github/scripts/run_workflow_run_steps.rb --workflow repo/.github/workflows/tests-android.yml --job layer1-tests --default-working-directory repo
       - name: Run tests on Android emulator
         if: ${{ steps.shard-support.outputs.run_shard == 'true' }}
+        # Below the job limit: a step that runs into its own limit fails, and the
+        # artifacts are still uploaded. A job that does is cancelled without them.
+        timeout-minutes: 36
         uses: reactivecircus/android-emulator-runner@v2
         env:
           ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
