@@ -34,7 +34,9 @@ const WORKFLOW_FILES = [
 ];
 
 const RESULTS_FILE = "downstream-results.json";
-const OVERALL_TIMEOUT_MS = 220 * 60 * 1000;
+// Platform jobs stop after 45 minutes, but they may wait for a free runner
+// first (macOS above all).
+const OVERALL_TIMEOUT_MS = 90 * 60 * 1000;
 const DISCOVERY_TIMEOUT_MS = 5 * 60 * 1000;
 const DISCOVERY_INTERVAL_MS = 5000;
 const POLL_INTERVAL_MS = 30_000;

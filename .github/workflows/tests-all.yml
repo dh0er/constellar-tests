@@ -43,7 +43,9 @@ jobs:
     dispatch:
         name: Dispatch and monitor all test workflows
         runs-on: ubuntu-latest
-        timeout-minutes: 240
+        # Longer than the 90 minutes that run_all_tests.js waits, so that it can
+        # still report and fetch the logs of failed runs.
+        timeout-minutes: 105
         steps:
             # The dispatcher lives in .github/scripts/run_all_tests.js (tests:
             # node --test .github/scripts/run_all_tests.test.js).

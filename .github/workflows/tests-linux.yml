@@ -35,7 +35,8 @@ jobs:
   test:
     name: Run tests on Linux (${{ matrix.label }})
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    # Successful jobs take up to 30 minutes; a job that runs longer hangs.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
