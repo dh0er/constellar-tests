@@ -73,6 +73,14 @@ jobs:
       TEST_SHARD_TOTAL: "4"
       TEST_SHARD_0_OFFSET_SECONDS: "0"
     steps:
+      # The Supabase and PowerSync ports of the source repository lie in the
+      # kernel's ephemeral port range (32768-60999), so any outgoing connection
+      # may take one as its source port; `supabase start` then cannot bind it.
+      # Reserve them before anything else runs. This does not free a port that
+      # is already taken: test.py of the source repository closes such a
+      # connection before it starts Supabase.
+      - name: Reserve the local Supabase and PowerSync ports
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=54320-54329,55432
       - uses: actions/checkout@v7
       - name: Setup SSH (deploy key)
         uses: webfactory/ssh-agent@v0.10.0
