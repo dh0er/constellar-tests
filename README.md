@@ -21,6 +21,11 @@ repository (inputs `source_sha`, `source_pr`, `dispatch_id`).
     --jq '.[] | select(.displayTitle | contains("<source_sha>"))'
   ```
 
+- **PR tests** (`tests-pr.yml`) is the fast parallel PR gate: two Linux jobs
+  (`host` for static analysis, unit and harness suites; `vps-sql` for VPS
+  renderer contracts, Linux tool tests, tracked-secrets `--checkers-only`, Edge
+  dependency graph and Supabase SQL contract suites) with zero macOS runners and
+  zero Layer-2 integration shards.
 - **Run All Tests** (`tests-all.yml`) dispatches the six platform workflows
   with its own dispatch id `rat-<run id>-<attempt>` and takes the id of each
   platform run from the dispatch API; without one it looks the run up by that

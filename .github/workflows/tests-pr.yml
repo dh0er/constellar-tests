@@ -1,0 +1,174 @@
+name: PR tests
+run-name: >-
+  PR tests · ${{ inputs.source_sha || 'no source_sha' }}${{ inputs.source_pr && format(' · PR {0}', inputs.source_pr) || '' }}${{ inputs.dispatch_id && format(' · [{0}]', inputs.dispatch_id) || '' }}
+
+# Fast parallel PR gate for the source repository (2 Ubuntu runners, 0 macOS):
+# runs the Linux `host` role (flutter analyze, unit & harness suites) and the
+# `vps-sql` role (VPS renderer contracts, Linux tool tests, tracked-secrets
+# --checkers-only, Edge dependency graph & Supabase SQL contract suites) without
+# the 4 Layer-2 integration shards or the other 5 platform matrices.
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Source repo that triggered this workflow"
+        required: false
+        default: ""
+      source_ref:
+        description: "Git ref in the source repo to test (e.g. refs/pull/123/merge or refs/heads/main)"
+        required: false
+        default: ""
+      source_sha:
+        description: "Commit SHA in the source repo to test (optional)"
+        required: false
+        default: ""
+      source_pr:
+        description: "PR number in the source repo (optional)"
+        required: false
+        default: ""
+      dispatch_id:
+        description: "Correlation id of the dispatching run (optional); part of the run name, so the dispatcher finds exactly this run"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    tests-pr-${{ inputs.source_repo || github.repository }}-${{ inputs.source_pr || inputs.source_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: PR tests (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    # Successful jobs take ~10-20 minutes; a job that runs longer hangs.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "vps-sql"
+            artifact_suffix: "vps-sql"
+            role: "vps-sql"
+          - label: "host"
+            artifact_suffix: "host"
+            role: "host"
+    env:
+      REPO_PATH: ${{ secrets.REPO_PATH }}
+      ENV_FILE_B64: ${{ secrets.ENV_FILE_B64 }}
+      TEST_RUNNER_ROLE: ${{ matrix.role }}
+      TEST_SHARD_INDEX: "0"
+      TEST_SHARD_TOTAL: "1"
+      TEST_SHARD_0_OFFSET_SECONDS: "0"
+    steps:
+      # The Supabase and PowerSync ports of the source repository lie in the
+      # kernel's ephemeral port range (32768-60999), so any outgoing connection
+      # may take one as its source port; `supabase start` then cannot bind it.
+      - name: Reserve the local Supabase and PowerSync ports
+        if: ${{ matrix.role == 'vps-sql' }}
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=54320-54329,55432
+      - uses: actions/checkout@v7
+      - name: Setup SSH (deploy key)
+        uses: webfactory/ssh-agent@v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.REPO_SSH_KEY }}
+      - name: Trust github.com host key
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+      - name: Clone repository
+        run: git clone --quiet "${{ secrets.REPO_PATH }}" repo
+      - name: Checkout requested source ref/SHA (optional)
+        if: ${{ inputs.source_ref != '' || inputs.source_sha != '' }}
+        working-directory: repo
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.source_ref }}" ]; then
+            git fetch --quiet --no-tags --prune origin "${{ inputs.source_ref }}"
+            git checkout --quiet --detach FETCH_HEAD
+          elif [ -n "${{ inputs.source_sha }}" ]; then
+            git fetch --quiet --no-tags --prune origin "${{ inputs.source_sha }}" || true
+            git checkout --quiet --detach "${{ inputs.source_sha }}"
+          fi
+      - name: Verify role support in source repo
+        shell: bash
+        run: |
+          set -euo pipefail
+          script="repo/.github/scripts/tests-linux/layer2-tests/run-tests.sh"
+          if ! grep -q "TEST_RUNNER_ROLE" "$script" 2>/dev/null; then
+            echo "Source ref lacks TEST_RUNNER_ROLE support required by tests-pr.yml" >&2
+            exit 1
+          fi
+          if [[ "${{ matrix.role }}" == "vps-sql" ]] && ! grep -q "vps-sql)" "$script" 2>/dev/null; then
+            echo "Source ref lacks TEST_RUNNER_ROLE=vps-sql support required by tests-pr.yml" >&2
+            exit 1
+          fi
+      - uses: actions/setup-python@v7
+        if: ${{ matrix.role == 'vps-sql' }}
+        with:
+          python-version: "3.11"
+          architecture: x64
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.15.0"
+          check-latest: false
+      - name: Read pinned Flutter version from source repo
+        id: flutter-version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f repo/.flutter-version ]]; then
+            version="$(tr -d '\r\n' < repo/.flutter-version)"
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Flutter pin: $version" >&2; exit 1; }
+          else
+            version="3.41.2"
+            echo "No .flutter-version in the source repo; falling back to Flutter $version"
+          fi
+          echo "Using Flutter $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ steps.flutter-version.outputs.version }}
+          channel: "stable"
+          cache: true
+      - name: Read pinned Supabase CLI version from source repo
+        if: ${{ matrix.role == 'vps-sql' }}
+        id: supabase-cli-version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(awk '/supabase\/setup-cli@/{found=1} found && /version:/{print $2; exit}' repo/.github/workflows/tests-linux.yml | tr -d '"\r')"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "No exact Supabase CLI pin in the source workflow ('$version'); using '${version:-latest}'"
+            version="${version:-latest}"
+          fi
+          echo "Using Supabase CLI $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: supabase/setup-cli@v3
+        if: ${{ matrix.role == 'vps-sql' }}
+        with:
+          version: ${{ steps.supabase-cli-version.outputs.version }}
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - name: Run interpreter (execute 'run' steps from cloned workflow)
+        # Below the job limit: a step that runs into its own limit fails, and the
+        # artifacts are still uploaded. A job that does is cancelled without them.
+        timeout-minutes: 36
+        env:
+          CI_LOG_PUBLIC_KEY: ${{ secrets.CI_LOG_PUBLIC_KEY }}
+        run: node .github/scripts/ci_crypto.mjs wrap -- ruby .github/scripts/run_workflow_run_steps.rb --workflow repo/.github/workflows/tests-linux.yml --job layer2-tests --default-working-directory repo
+      - name: Encrypt failure artifacts
+        if: ${{ failure() }}
+        env:
+          CI_LOG_PUBLIC_KEY: ${{ secrets.CI_LOG_PUBLIC_KEY }}
+        run: node .github/scripts/ci_crypto.mjs encrypt-artifact --base-dir repo/integration_test --out "$RUNNER_TEMP/pr-tests-linux-${{ matrix.artifact_suffix }}.tar.gz.cenc1" screenshots
+      - uses: actions/upload-artifact@v7
+        if: ${{ failure() }}
+        with:
+          name: pr-tests-linux-${{ matrix.artifact_suffix }}
+          path: ${{ runner.temp }}/pr-tests-linux-${{ matrix.artifact_suffix }}.tar.gz.cenc1
+          if-no-files-found: ignore
