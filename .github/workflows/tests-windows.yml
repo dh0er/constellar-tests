@@ -113,6 +113,10 @@ jobs:
           fi
           echo "Using Flutter $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Provide unzip
+        if: ${{ steps.shard-support.outputs.run_shard == 'true' }}
+        shell: bash
+        run: bash .github/scripts/provide_unzip.sh
       - uses: subosito/flutter-action@v2
         if: ${{ steps.shard-support.outputs.run_shard == 'true' }}
         with:
