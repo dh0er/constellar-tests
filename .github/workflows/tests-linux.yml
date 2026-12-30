@@ -45,9 +45,15 @@ jobs:
             artifact_suffix: "vps-sql"
             role: "vps-sql"
             shard: "0"
-          - label: "host"
-            artifact_suffix: "host"
+          - label: "host unit"
+            artifact_suffix: "host-unit"
             role: "host"
+            host_part: "unit"
+            shard: "0"
+          - label: "host harness"
+            artifact_suffix: "host-harness"
+            role: "host"
+            host_part: "harness"
             shard: "0"
           - label: "shard 0"
             artifact_suffix: "shard-0"
@@ -69,6 +75,8 @@ jobs:
       REPO_PATH: ${{ secrets.REPO_PATH }}
       ENV_FILE_B64: ${{ secrets.ENV_FILE_B64 }}
       TEST_RUNNER_ROLE: ${{ matrix.role }}
+      # Which half of the host role this job runs, see split_host_role.mjs.
+      TEST_HOST_PART: ${{ matrix.host_part }}
       TEST_SHARD_INDEX: ${{ matrix.shard }}
       TEST_SHARD_TOTAL: "4"
       TEST_SHARD_0_OFFSET_SECONDS: "0"
@@ -181,6 +189,9 @@ jobs:
         with:
           node-version: "24.15.0"
           check-latest: false
+      - name: Split the host suites between two jobs
+        if: ${{ steps.shard-support.outputs.run_shard == 'true' && matrix.host_part }}
+        run: node .github/scripts/split_host_role.mjs repo/.github/scripts/tests-linux/layer2-tests/run-tests.sh
       - name: Read pinned Flutter version from source repo
         if: ${{ steps.shard-support.outputs.run_shard == 'true' }}
         id: flutter-version

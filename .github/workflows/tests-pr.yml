@@ -2,11 +2,12 @@ name: PR tests
 run-name: >-
   PR tests · ${{ inputs.source_sha || 'no source_sha' }}${{ inputs.source_pr && format(' · PR {0}', inputs.source_pr) || '' }}${{ inputs.dispatch_id && format(' · [{0}]', inputs.dispatch_id) || '' }}
 
-# Fast parallel PR gate for the source repository (2 Ubuntu runners, 0 macOS):
-# runs the Linux `host` role (flutter analyze, unit & harness suites) and the
-# `vps-sql` role (VPS renderer contracts, Linux tool tests, tracked-secrets
-# --checkers-only, Edge dependency graph & Supabase SQL contract suites) without
-# the 4 Layer-2 integration shards or the other 5 platform matrices.
+# Fast parallel PR gate for the source repository (3 Ubuntu runners, 0 macOS):
+# runs the Linux `host` role on two runners (flutter analyze & unit suite,
+# harness suite) and the `vps-sql` role (VPS renderer contracts, Linux tool
+# tests, tracked-secrets --checkers-only, Edge dependency graph & Supabase SQL
+# contract suites) without the 4 Layer-2 integration shards or the other 5
+# platform matrices.
 on:
   workflow_dispatch:
     inputs:
@@ -43,7 +44,7 @@ jobs:
   test:
     name: PR tests (${{ matrix.label }})
     runs-on: ubuntu-latest
-    # Successful jobs take ~10-20 minutes; a job that runs longer hangs.
+    # Successful jobs take ~10-30 minutes; a job that runs longer hangs.
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -52,13 +53,20 @@ jobs:
           - label: "vps-sql"
             artifact_suffix: "vps-sql"
             role: "vps-sql"
-          - label: "host"
-            artifact_suffix: "host"
+          - label: "host unit"
+            artifact_suffix: "host-unit"
             role: "host"
+            host_part: "unit"
+          - label: "host harness"
+            artifact_suffix: "host-harness"
+            role: "host"
+            host_part: "harness"
     env:
       REPO_PATH: ${{ secrets.REPO_PATH }}
       ENV_FILE_B64: ${{ secrets.ENV_FILE_B64 }}
       TEST_RUNNER_ROLE: ${{ matrix.role }}
+      # Which half of the host role this job runs, see split_host_role.mjs.
+      TEST_HOST_PART: ${{ matrix.host_part }}
       TEST_SHARD_INDEX: "0"
       TEST_SHARD_TOTAL: "1"
       TEST_SHARD_0_OFFSET_SECONDS: "0"
@@ -115,6 +123,9 @@ jobs:
         with:
           node-version: "24.15.0"
           check-latest: false
+      - name: Split the host suites between two jobs
+        if: ${{ matrix.host_part }}
+        run: node .github/scripts/split_host_role.mjs repo/.github/scripts/tests-linux/layer2-tests/run-tests.sh
       - name: Read pinned Flutter version from source repo
         id: flutter-version
         shell: bash
